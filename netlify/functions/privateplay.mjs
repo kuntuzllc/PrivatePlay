@@ -68,6 +68,24 @@ async function runYtdlp(args) {
   ], { env, timeout: 40000, maxBuffer: 5 * 1024 * 1024, windowsHide: true });
   return JSON.parse(stdout);
 }
+// Return only fixed diagnostic labels. Never record provider text or command arguments.
+export function classifyFailure(error) {
+  const message = String(error?.message || "");
+  const stderr = String(error?.stderr || "");
+  if (message === "Missing extraction executable.") return "missing_binary";
+  if (message === "Unsupported extraction runtime.") return "unsupported_runtime";
+  if (["ENOENT", "EACCES", "ENOEXEC", "EPERM"].includes(error?.code)) return "executable_error";
+  if (error?.killed || error?.code === "ETIMEDOUT") return "execution_timeout";
+  if (/GLIBC_[0-9]|GLIBCXX_|error while loading shared libraries|failed to load python shared library/i.test(stderr)) return "runtime_library_error";
+  if (/sign in to confirm|confirm you.re not a bot|captcha|login required/i.test(stderr)) return "provider_authentication_required";
+  if (/HTTP Error 429|too many requests/i.test(stderr)) return "provider_rate_limited";
+  if (/HTTP Error 403|forbidden/i.test(stderr)) return "provider_forbidden";
+  if (/unable to download|timed out|temporary failure in name resolution|connection refused|network is unreachable/i.test(stderr)) return "provider_network_error";
+  if (/no supported javascript runtime|javascript runtime|challenge solver/i.test(stderr)) return "javascript_runtime_error";
+  if (error instanceof SyntaxError) return "invalid_provider_response";
+  return "extraction_failed";
+}
+
 async function sponsorSegments(id) {
   try {
     const url = new URL("https://sponsor.ajay.app/api/skipSegments");
@@ -86,7 +104,8 @@ async function sponsorSegments(id) {
 }
 export function createHandler({ run = runYtdlp, segments = sponsorSegments,
   getToken = () => process.env.PRIVATEPLAY_TOKEN,
-  sponsorEnabled = () => process.env.PRIVATEPLAY_SPONSORBLOCK === "1"
+  sponsorEnabled = () => process.env.PRIVATEPLAY_SPONSORBLOCK === "1",
+  reportFailure = (reason) => console.warn("PrivatePlay extraction failure:", reason)
 } = {}) {
   return async function handler(req) {
     const url = new URL(req.url);
@@ -118,8 +137,9 @@ export function createHandler({ run = runYtdlp, segments = sponsorSegments,
         return response(200, { url: data.url, segments: skips });
       }
       return response(404, { error: "Not found." });
-    } catch {
+    } catch (error) {
       // Do not log tokens, query text, provider output, or signed media URLs.
+      reportFailure(classifyFailure(error));
       return response(502, { error: "Video provider unavailable." });
     }
   };

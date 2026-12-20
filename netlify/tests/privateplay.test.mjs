@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { createHandler } from "../functions/privateplay.mjs";
+import { createHandler, classifyFailure } from "../functions/privateplay.mjs";
 const token = "a".repeat(43);
 const call = (handler, path, auth = token) =>
   handler(new Request("https://example.netlify.app" + path,
@@ -47,4 +47,17 @@ test("provider failures do not reveal errors", async () => {
   const r = await call(make({run: async () => {throw new Error("secret");}}), "/search?q=test");
   assert.equal(r.status, 502);
   assert.equal((await r.json()).error, "Video provider unavailable.");
+});
+
+test("safe diagnostic classification does not leak provider data", async () => {
+  const reasons = [];
+  const error = Object.assign(new Error("private query or URL"), { stderr: "Sign in to confirm you're not a bot: sensitive query" });
+  const h = make({run: async () => { throw error; }, reportFailure: r => reasons.push(r)});
+  const r = await call(h, "/search?q=private");
+  assert.equal(r.status, 502);
+  assert.deepEqual(reasons, ["provider_authentication_required"]);
+  assert.deepEqual(await r.json(), {error: "Video provider unavailable."});
+  assert.equal(classifyFailure(new Error("Missing extraction executable.")), "missing_binary");
+  assert.equal(classifyFailure({code:"EACCES"}), "executable_error");
+  assert.equal(classifyFailure({stderr:"GLIBC_2.38 not found"}), "runtime_library_error");
 });
