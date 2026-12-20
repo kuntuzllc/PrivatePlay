@@ -1,0 +1,29 @@
+name: Build iPhone IPA (unsigned)
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install project generator
+        run: brew install xcodegen
+      - name: Generate Xcode project
+        working-directory: iOS
+        run: xcodegen generate
+      - name: Build unsigned device application
+        working-directory: iOS
+        run: |
+          xcodebuild -project PrivatePlay.xcodeproj -scheme PrivatePlay -configuration Release -sdk iphoneos -destination 'generic/platform=iOS' -derivedDataPath build CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO build
+      - name: Package unsigned IPA
+        run: |
+          mkdir -p Payload
+          cp -R iOS/build/Build/Products/Release-iphoneos/PrivatePlay.app Payload/
+          zip -qry PrivatePlay-unsigned.ipa Payload
+          unzip -t PrivatePlay-unsigned.ipa
+      - uses: actions/upload-artifact@v4
+        with:
+          name: PrivatePlay-unsigned-IPA
+          path: PrivatePlay-unsigned.ipa

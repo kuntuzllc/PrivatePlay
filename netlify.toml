@@ -1,0 +1,12 @@
+[build]
+  base = "."
+  command = "bash netlify/build.sh"
+  publish = "netlify/public"
+  functions = "netlify/functions"
+
+[build.environment]
+  NODE_VERSION = "22"
+
+[functions]
+  node_bundler = "esbuild"
+  included_files = ["netlify/bin/yt-dlp_linux"]
