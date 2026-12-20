@@ -1,0 +1,12 @@
+.env
+.venv/
+__pycache__/
+*.ipa
+*.xcarchive
+iOS/Generated/
+iOS/PrivatePlay.xcodeproj/
+iOS/build/
+.DS_Store
+
+netlify/bin/
+.netlify/
