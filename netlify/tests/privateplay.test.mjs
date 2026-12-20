@@ -1,63 +1,62 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { createHandler, classifyFailure } from "../functions/privateplay.mjs";
+import { createHandler } from "../functions/privateplay.mjs";
 const token = "a".repeat(43);
+const key = "fake-test-api-key";
 const call = (handler, path, auth = token) =>
   handler(new Request("https://example.netlify.app" + path,
     { headers: auth ? { Authorization: "Bearer " + auth } : {} }));
-const make = (extras = {}) => createHandler({ getToken: () => token, ...extras });
-test("health needs no token", async () => {
+const make = (extras = {}) => createHandler({getToken: () => token, getKey: () => key, ...extras});
+test("health is public and never reveals credentials", async () => {
   const r = await call(make(), "/health", "");
   assert.equal(r.status, 200);
+  assert.deepEqual(await r.json(), { status:"ok", mode:"youtube-data-api" });
   assert.equal(r.headers.get("cache-control"), "no-store");
 });
-test("missing or incorrect token rejected without extraction", async () => {
-  const h = make({ run: () => assert.fail("extractor called") });
-  assert.equal((await call(h, "/search?q=hello", "")).status, 401);
-  assert.equal((await call(h, "/stream?id=abcdefghijk", "bad")).status, 401);
+test("authorization is required before any upstream calls", async () => {
+  const h = make({request: () => assert.fail("unexpected fetch")});
+  assert.equal((await call(h, "/search?q=test", "")).status, 401);
+  assert.equal((await call(h, "/search?q=test", "bad")).status, 401);
 });
-test("invalid input rejected", async () => {
-  const h = make({ run: () => assert.fail("extractor called") });
+test("invalid queries and missing configuration do not call Google", async () => {
+  const h = make({request: () => assert.fail("unexpected fetch")});
   assert.equal((await call(h, "/search?q=")).status, 400);
-  assert.equal((await call(h, "/stream?id=https://localhost")).status, 400);
+  const r = await call(make({getKey: () => ""}), "/search?q=music");
+  assert.equal(r.status, 503);
 });
-test("search matches iOS response schema and passes query as one argument", async () => {
-  const h = make({ run: async args => {
-    assert.equal(args.at(-1), "ytsearch12:lofi music");
-    return { entries: [{ id: "abcdefghijk", title: "Music", uploader: "Creator" }, {id: "invalid"}] };
-  } });
-  assert.deepEqual(await (await call(h, "/search?q=lofi%20music")).json(),
-    [{ id: "abcdefghijk", title: "Music", channel: "Creator" }]);
+test("official search sends the API key only as a header and returns the existing iOS schema", async () => {
+  const h = make({request: async (url, options) => {
+    assert.equal(url.origin, "https://youtube.googleapis.com");
+    assert.equal(url.pathname, "/youtube/v3/search");
+    assert.equal(url.searchParams.get("q"), "Nepali music & folk");
+    assert.equal(url.searchParams.get("type"), "video");
+    assert.equal(url.searchParams.get("key"), null);
+    assert.equal(options.headers["x-goog-api-key"], key);
+    assert.equal(options.redirect,"error");
+    return Response.json({items:[
+      {id:{videoId:"abcdefghijk"},snippet:{title:"Music &amp; more",channelTitle:"Artist"}},
+      {id:{videoId:"notvalid"},snippet:{title:"Invalid"}}
+    ]});
+  }});
+  const r = await call(h, "/search?q=Nepali%20music%20%26%20folk");
+  assert.equal(r.status, 200);
+  assert.deepEqual(await r.json(), [{id:"abcdefghijk",title:"Music & more",channel:"Artist"}]);
 });
-test("forbidden destination rejected", async () => {
-  for (const url of ["https://googlevideo.com.evil.org/x","http://googlevideo.com","https://127.0.0.1/x","https://user@googlevideo.com/x"]) {
-    assert.equal((await call(make({run: async () => ({url})}), "/stream?id=abcdefghijk")).status, 502);
-  }
+test("official playback is not a stream extractor", async () => {
+  const r = await call(make({request:()=>assert.fail("unexpected fetch")}), "/stream?id=abcdefghijk");
+  assert.equal(r.status, 410);
 });
-test("sponsor opt-in and playback contract", async () => {
-  const run = async () => ({ url: "https://rr1.googlevideo.com/videoplayback" });
-  const segments = async () => [[1,4]];
-  const disabled = make({run,segments: () => assert.fail("not opted in"),sponsorEnabled: () => false});
-  assert.deepEqual((await (await call(disabled, "/stream?id=abcdefghijk&sponsor=1")).json()).segments, []);
-  const enabled = make({run,segments,sponsorEnabled: () => true});
-  assert.deepEqual(await (await call(enabled, "/stream?id=abcdefghijk&sponsor=1")).json(),
-    {url: "https://rr1.googlevideo.com/videoplayback", segments: [[1,4]]});
+test("quota errors do not leak credentials or Google payloads", async () => {
+  const errors=[];
+  const h=make({request:async()=>new Response(key,{status:403}),reportFailure:r=>errors.push(r)});
+  const r=await call(h,"/search?q=music");
+  assert.equal(r.status,502);
+  assert.ok(!(await r.text()).includes(key));
+  assert.deepEqual(errors,["key_or_quota_rejected"]);
 });
-test("provider failures do not reveal errors", async () => {
-  const r = await call(make({run: async () => {throw new Error("secret");}}), "/search?q=test");
-  assert.equal(r.status, 502);
-  assert.equal((await r.json()).error, "Video provider unavailable.");
-});
-
-test("safe diagnostic classification does not leak provider data", async () => {
-  const reasons = [];
-  const error = Object.assign(new Error("private query or URL"), { stderr: "Sign in to confirm you're not a bot: sensitive query" });
-  const h = make({run: async () => { throw error; }, reportFailure: r => reasons.push(r)});
-  const r = await call(h, "/search?q=private");
-  assert.equal(r.status, 502);
-  assert.deepEqual(reasons, ["provider_authentication_required"]);
-  assert.deepEqual(await r.json(), {error: "Video provider unavailable."});
-  assert.equal(classifyFailure(new Error("Missing extraction executable.")), "missing_binary");
-  assert.equal(classifyFailure({code:"EACCES"}), "executable_error");
-  assert.equal(classifyFailure({stderr:"GLIBC_2.38 not found"}), "runtime_library_error");
+test("malformed data and network errors are safe", async () => {
+  const r=await call(make({request:async()=>Response.json({unexpected:true})}),"/search?q=music");
+  assert.equal(r.status,502);
+  const h=make({request: async()=>{throw new Error(key);},reportFailure:()=>{}});
+  assert.ok(!(await (await call(h,"/search?q=music")).text()).includes(key));
 });

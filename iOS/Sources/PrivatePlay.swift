@@ -12,6 +12,7 @@ struct Stream: Decodable {
     let url: URL
     let segments: [[Double]]
 }
+struct ServerErrorResponse: Decodable { let error: String }
 struct APIError: LocalizedError {
     let message: String
     var errorDescription: String? { message }
@@ -80,7 +81,8 @@ struct API {
             if let http = response as? HTTPURLResponse, http.statusCode == 401 {
                 throw APIError(message: "Server rejected your access token.")
             }
-            throw APIError(message: "Server could not complete the request. Check its setup and try again.")
+            let serverError = try? JSONDecoder().decode(ServerErrorResponse.self, from: data)
+            throw APIError(message: serverError?.error ?? "Server could not complete the request. Check its setup and try again.")
         }
         return try JSONDecoder().decode(T.self, from: data)
     }
@@ -150,6 +152,13 @@ struct API {
             player.play()
         } catch { problem = "Could not activate audio playback." }
     }
+    func stop() {
+        player.pause()
+        player.replaceCurrentItem(with: nil)
+        current = nil; playing = false; problem = nil
+        MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
+        try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+    }
     func toggle() { if playing { player.pause() } else { resume() } }
     func seek(_ target: Double) {
         guard target.isFinite else { return }
@@ -198,9 +207,10 @@ struct NativePlayer: UIViewControllerRepresentable {
 }
 @MainActor struct MainView: View {
     @EnvironmentObject var media: PlayerState
+    @Environment(\.openURL) private var openURL
     @AppStorage("server") private var server = ""
-    @AppStorage("sponsor") private var sponsor = false
-    @AppStorage("collection") private var collection = Data()
+    @AppStorage("officialSavedIDs") private var collection = Data()
+    @AppStorage("collection") private var legacyCollection = Data()
     @State private var query = ""
     @State private var results: [Video] = []
     @State private var busy = false
@@ -208,7 +218,10 @@ struct NativePlayer: UIViewControllerRepresentable {
     @State private var settings = false
     @State private var savedOnly = false
     @State private var token = TokenStore.load()
-    private var saved: [Video] { (try? JSONDecoder().decode([Video].self, from: collection)) ?? [] }
+    private var savedIDs: [String] { (try? JSONDecoder().decode([String].self, from: collection)) ?? [] }
+    private var saved: [Video] { savedIDs.map { id in
+        results.first(where: { $0.id == id }) ?? Video(id: id, title: "Saved YouTube video", channel: id)
+    } }
     private var api: API { API(base: server, token: token) }
     var body: some View {
         NavigationStack {
@@ -241,11 +254,14 @@ struct NativePlayer: UIViewControllerRepresentable {
                 Picker("Collection", selection: $savedOnly) {
                     Text("Discover").tag(false); Text("Saved").tag(true)
                 }.pickerStyle(.segmented).padding(.horizontal)
+                if !savedOnly && !results.isEmpty {
+                    Text("YouTube search results · Opens in YouTube").font(.caption).foregroundStyle(.secondary).padding(.top, 8)
+                }
                 if busy { ProgressView("Connecting…").padding() }
                 if (savedOnly ? saved : results).isEmpty && !busy {
                     ContentUnavailableView(savedOnly ? "No saved videos" : "Find something to play",
                         systemImage: savedOnly ? "bookmark" : "play.rectangle",
-                        description: Text(savedOnly ? "Bookmark videos to find them here." : "Search your private server or paste an HTTPS media link."))
+                        description: Text(savedOnly ? "Bookmark videos to find them here." : "Search YouTube or paste an authorized HTTPS media link."))
                 } else {
                     List(savedOnly ? saved : results) { video in
                         HStack(spacing: 14) {
@@ -279,8 +295,9 @@ struct NativePlayer: UIViewControllerRepresentable {
                             SecureField("Access token", text: $token).textContentType(.password)
                         }
                         Section("Privacy") {
-                            Toggle("Skip sponsored segments", isOn: $sponsor)
-                            Text("When enabled, your server sends video IDs to the SponsorBlock public service. No Google login is used.").font(.footnote)
+                            Text("Search uses the official YouTube Data API. Videos open in YouTube or your browser. Your server does not receive Google account credentials. Direct authorized media can play in PrivatePlay.").font(.footnote)
+                            Link("YouTube Terms of Service", destination: URL(string: "https://www.youtube.com/t/terms")!)
+                            Link("Google Privacy Policy", destination: URL(string: "https://policies.google.com/privacy")!)
                             Button("Clear saved videos", role: .destructive) { collection = Data() }
                         }
                     }.navigationTitle("Settings").toolbar {
@@ -293,12 +310,20 @@ struct NativePlayer: UIViewControllerRepresentable {
                     }
                 }.presentationDetents([.medium, .large])
             }
-        }.tint(.teal)
+        }.tint(.teal).onAppear {
+            if !legacyCollection.isEmpty {
+                let legacy = (try? JSONDecoder().decode([Video].self, from: legacyCollection)) ?? []
+                var ids = savedIDs
+                for video in legacy where video.id.range(of: "^[A-Za-z0-9_-]{11}$", options: .regularExpression) != nil && !ids.contains(video.id) { ids.append(video.id) }
+                collection = (try? JSONEncoder().encode(ids)) ?? Data()
+                legacyCollection = Data()
+            }
+        }
     }
     private func toggleSaved(_ video: Video) {
-        var list = saved
-        if list.contains(where: { $0.id == video.id }) { list.removeAll { $0.id == video.id } }
-        else { list.insert(video, at: 0) }
+        var list = savedIDs
+        if list.contains(video.id) { list.removeAll { $0 == video.id } }
+        else { list.insert(video.id, at: 0) }
         collection = (try? JSONEncoder().encode(list)) ?? Data()
     }
     private func youtubeID(_ text: String) -> String? {
@@ -334,12 +359,14 @@ struct NativePlayer: UIViewControllerRepresentable {
         if let url = URL(string: video.id), url.scheme == "https", url.host != nil {
             media.start(video, stream: Stream(url: url, segments: [])); return
         }
-        do {
-            let stream: Stream = try await api.request("/stream", [
-                URLQueryItem(name: "id", value: video.id),
-                URLQueryItem(name: "sponsor", value: sponsor ? "1" : "0")
-            ])
-            media.start(video, stream: stream)
-        } catch { self.error = error.localizedDescription }
+        guard video.id.range(of: "^[A-Za-z0-9_-]{11}$", options: .regularExpression) != nil else {
+            error = "Invalid YouTube video ID."; return
+        }
+        var components = URLComponents()
+        components.scheme = "https"; components.host = "www.youtube.com"; components.path = "/watch"
+        components.queryItems = [URLQueryItem(name: "v", value: video.id)]
+        guard let url = components.url else { return }
+        media.stop()
+        openURL(url)
     }
 }

@@ -9,4 +9,3 @@
 
 [functions]
   node_bundler = "esbuild"
-  included_files = ["netlify/bin/yt-dlp_linux"]

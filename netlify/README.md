@@ -1,9 +1,7 @@
-# Netlify deployment (experimental)
+# Netlify backend
 
-Import calmesuraj/ytd with branch main. Base directory blank/repo root, build command bash netlify/build.sh, publish netlify/public, functions netlify/functions. netlify.toml preconfigures these. No Python server or Docker instance is required on your computer.
+Use the repository root and main branch. Build: `bash netlify/build.sh`. Publish: `netlify/public`. Functions: `netlify/functions`. The build no longer downloads or executes a video extractor.
 
-In Netlify project environment variables, set PRIVATEPLAY_TOKEN to a new random URL-safe secret (minimum 32 characters), AWS_LAMBDA_JS_RUNTIME=nodejs22.x (scope Functions), and optionally PRIVATEPLAY_SPONSORBLOCK=1 (off by default). Do not commit secrets. Redeploy after changing them. The build pins and checksum-verifies yt-dlp's official Linux x64 executable, runs tests, and bundles the executable into the function. It uses the Node runtime for EJS rather than bundling Deno. Build-time checksum is from the same upstream release, not an independent security audit.
+Set `PRIVATEPLAY_TOKEN` and `YOUTUBE_API_KEY` in the project's environment variables, including Functions scope. Mark as secret. Create the key in Google Cloud and restrict it to YouTube Data API v3. No Google account cookies are used. Deploy after changes. `PRIVATEPLAY_SPONSORBLOCK` is no longer used.
 
-Open https://YOUR-SITE.netlify.app/health for status:ok. This only confirms the function is deployed; search/stream require the token. In PrivatePlay Settings put only the HTTPS origin (no path) and token. Test search and then actual playback on your phone. The current iOS build is search-based.
-
-Limitations: Netlify Linux x64, runtime bundle size, process-execution availability, and 60-second request limits must be verified using an actual deploy. YouTube may block cloud IPs, require authentication, or return URLs bound to the server IP or requiring headers; the app plays direct media, not a streaming proxy. No cookies or workarounds are configured. Ad-free playback is not guaranteed. The API is publicly reachable but bearer protected; do not share the key. Optional SponsorBlock shares video IDs and your cloud server IP with that service. No end-to-end playback or independent security audit has been performed. Keep the dependency version current and monitor quotas.
+GET /health returns status and backend mode. GET /search?q=... requires the private bearer token and uses YouTube Data API v3. GET /stream is retained only for an upgrade notice. The iOS 1.1 app opens playback in the YouTube app or browser, rather than extracting media.
